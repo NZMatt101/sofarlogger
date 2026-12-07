@@ -5,6 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Savings</title>
 <link rel="stylesheet" href="style.css?v=3">
+<style>
+.cal { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+.cal .dow { color: var(--muted); font-size: 12px; text-align: center; padding-bottom: 2px; }
+.cal button { padding: 6px 2px; min-height: 52px; display: flex; flex-direction: column; align-items: center; gap: 2px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.cal button .d { font-weight: 600; }
+.cal button .g { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.cal button[aria-pressed="true"] { background: var(--link); border-color: var(--link); color: #fff; }
+.cal button[aria-pressed="true"] .g { color: #fff; }
+.cal button:disabled { opacity: .35; cursor: default; }
+.cal button.today { box-shadow: inset 0 0 0 2px var(--accent); }
+</style>
 </head>
 <body>
 <noscript><div style="margin:8px 16px;padding:10px 14px;border:1px solid #c0392b;border-radius:8px;color:#c0392b">JavaScript is turned off in this browser, so live data and charts cannot load. Turn JavaScript on for this site (e.g. Samsung Internet: Settings, Sites and downloads, or disable content blockers for this site).</div></noscript>
@@ -43,6 +55,27 @@
           <th class="num">Grid</th><th class="num">Self-supplied</th><th class="num">Exported</th><th class="num">Grid cost</th></tr></thead>
         <tbody id="usageRows"></tbody></table></div>
     </details>
+  </section>
+
+  <section class="card" id="pickCard" hidden>
+    <div class="section-head"><h2>Grid import on selected days</h2>
+      <div class="controls"><button id="pickPrev" aria-label="Previous month">‹</button>
+        <strong id="pickMonth" style="min-width:8.5em;text-align:center"></strong>
+        <button id="pickNext" aria-label="Next month">›</button></div>
+    </div>
+    <div class="controls" id="pickTools" style="margin-bottom:10px">
+      <button data-pick="all">Whole month</button><button data-pick="weekdays">Weekdays</button>
+      <button data-pick="weekends">Weekends</button><button data-pick="clear">Clear all</button>
+    </div>
+    <div class="cal" id="pickCal" role="group" aria-label="Pick days"></div>
+    <div class="summary">Tap days to add or remove them; days in other months stay selected. Shift-click picks a range. Each day shows its grid import.</div>
+    <div class="kpis" id="pickKpis" style="margin-top:14px"></div>
+    <div id="pickTableBox" hidden style="margin-top:14px">
+      <div style="overflow-x:auto"><table class="events">
+        <thead><tr><th>Day</th><th class="num">Grid import</th><th class="num">Exported</th><th class="num">House used</th><th class="num">Grid cost</th></tr></thead>
+        <tbody id="pickRows"></tbody><tfoot id="pickFoot"></tfoot></table></div>
+      <div class="controls" style="margin-top:10px"><button id="pickCopy">Copy table</button><span class="summary" id="pickCopied"></span></div>
+    </div>
   </section>
 
   <section class="card">
@@ -198,11 +231,100 @@ function renderUsage() {
     (usageView === 'days' ? 'Showing the last 31 days.' : '');
 }
 
+// ---------------------------------------------------------------- grid import on picked days
+// The picked days are a per-browser convenience (remembered in localStorage when it's available).
+const PICK_KEY = 'solar.pickDays';
+let picked = new Set(), pickMonth = null, pickAnchor = null;
+try { picked = new Set(JSON.parse(localStorage.getItem(PICK_KEY) || '[]')); } catch (e) {}
+const savePicked = () => { try { localStorage.setItem(PICK_KEY, JSON.stringify([...picked].sort())); } catch (e) {} };
+const ymd = (y, m, d) => `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+
+function monthDays(ym) {
+  const [y, m] = ym.split('-').map(Number), n = new Date(y, m, 0).getDate();
+  return Array.from({ length: n }, (_, i) => ymd(y, m, i + 1));
+}
+
+function renderPick() {
+  const byDay = Object.fromEntries(usage.days.map(d => [d.day, d]));
+  const first = usage.days[0].day.slice(0, 7), last = isoDate(new Date()).slice(0, 7);
+  pickMonth ??= picked.size ? [...picked].sort().pop().slice(0, 7) : last;   // open where the picked days are
+  pickMonth = pickMonth < first ? first : pickMonth > last ? last : pickMonth;
+  const [y, m] = pickMonth.split('-').map(Number);
+  document.getElementById('pickMonth').textContent = new Date(y, m - 1, 15).toLocaleDateString('en-NZ', { month: 'long', year: 'numeric' });
+  document.getElementById('pickPrev').disabled = pickMonth <= first;
+  document.getElementById('pickNext').disabled = pickMonth >= last;
+  const today = isoDate(new Date());
+  const lead = (new Date(y, m - 1, 1).getDay() + 6) % 7;    // weeks start on Monday
+  document.getElementById('pickCal').innerHTML =
+    ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(d => `<div class="dow">${d}</div>`).join('') +
+    '<div></div>'.repeat(lead) +
+    monthDays(pickMonth).map(day => { const r = byDay[day];
+      return `<button data-day="${day}" aria-pressed="${picked.has(day)}" ${r ? '' : 'disabled'} class="${day === today ? 'today' : ''}"
+        title="${r ? `Grid import ${fmt(r.grid, 2)} kWh` : 'No reading'}"><span class="d">${+day.slice(8)}</span>
+        <span class="g">${r ? fmt(r.grid, 2) : '–'}</span></button>`; }).join('');
+
+  const rows = [...picked].sort().map(d => byDay[d]).filter(Boolean);
+  const sym = usage.symbol;
+  const money = v => sym + Number(v || 0).toLocaleString('en-NZ', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const t = rows.reduce((a, r) => { for (const f of ['grid', 'exported', 'used', 'grid_cost']) a[f] += r[f]; return a; },
+                        { grid: 0, exported: 0, used: 0, grid_cost: 0 });
+  const n = rows.length;
+  document.getElementById('pickKpis').innerHTML = !n ? '<div class="summary">No days picked yet.</div>' : [
+    ['Days picked', `${n}`, n > 1 ? `${esc(dayName(rows[0].day))} – ${esc(dayName(rows[n - 1].day))}` : esc(dayName(rows[0].day))],
+    ['Grid import', `${fmt(t.grid, 2)} <small>kWh</small>`, `average ${fmt(t.grid / n, 2)} kWh a day`],
+    ['Grid cost', money(t.grid_cost), 'at your import price'],
+    ['Exported', `${fmt(t.exported, 2)} <small>kWh</small>`, `house used ${fmt(t.used, 1)} kWh`],
+  ].map(([k, v, s]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div><div class="sub">${s}</div></div>`).join('');
+  document.getElementById('pickTableBox').hidden = !n;
+  document.getElementById('pickRows').innerHTML = rows.map(r => `<tr><td>${esc(dayName(r.day))}</td>
+    <td class="num">${fmt(r.grid, 2)} kWh</td><td class="num">${fmt(r.exported, 2)} kWh</td>
+    <td class="num">${fmt(r.used, 1)} kWh</td><td class="num">${money(r.grid_cost)}</td></tr>`).join('');
+  document.getElementById('pickFoot').innerHTML = n ? `<tr><th>Total (${n} day${n > 1 ? 's' : ''})</th>
+    <th class="num" style="text-align:right">${fmt(t.grid, 2)} kWh</th><th class="num" style="text-align:right">${fmt(t.exported, 2)} kWh</th>
+    <th class="num" style="text-align:right">${fmt(t.used, 1)} kWh</th><th class="num" style="text-align:right">${money(t.grid_cost)}</th></tr>` : '';
+}
+const dayName = d => new Date(d + 'T12:00').toLocaleDateString('en-NZ', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+
+document.getElementById('pickCal').onclick = e => {
+  const b = e.target.closest('button[data-day]'); if (!b || b.disabled) return;
+  const day = b.dataset.day, on = !picked.has(day);
+  if (e.shiftKey && pickAnchor) {             // range from the last tapped day, all set to the new state
+    const have = new Set(usage.days.map(d => d.day));
+    const [a, z] = [pickAnchor, day].sort();
+    for (const d of usage.days.map(x => x.day)) if (d >= a && d <= z && have.has(d)) on ? picked.add(d) : picked.delete(d);
+  } else on ? picked.add(day) : picked.delete(day);
+  pickAnchor = day; savePicked(); renderPick();
+};
+document.getElementById('pickTools').onclick = e => {
+  const b = e.target.closest('button[data-pick]'); if (!b) return;
+  const have = new Set(usage.days.map(d => d.day));
+  const days = monthDays(pickMonth).filter(d => have.has(d));
+  const wk = d => [0, 6].includes(new Date(d + 'T12:00').getDay());
+  if (b.dataset.pick === 'clear') picked.clear();
+  else for (const d of days) {
+    const want = b.dataset.pick === 'all' || (b.dataset.pick === 'weekends') === wk(d);
+    if (want) picked.add(d);
+  }
+  savePicked(); renderPick();
+};
+document.getElementById('pickPrev').onclick = () => { const [y, m] = pickMonth.split('-').map(Number);
+  pickMonth = isoDate(new Date(y, m - 2, 15)).slice(0, 7); renderPick(); };
+document.getElementById('pickNext').onclick = () => { const [y, m] = pickMonth.split('-').map(Number);
+  pickMonth = isoDate(new Date(y, m, 15)).slice(0, 7); renderPick(); };
+document.getElementById('pickCopy').onclick = async () => {
+  const lines = [['Day', 'Grid import kWh', 'Exported kWh', 'House used kWh', 'Grid cost'].join('\t'),
+    ...[...document.querySelectorAll('#pickRows tr, #pickFoot tr')].map(tr => [...tr.cells].map(c => c.textContent.replace(' kWh', '').trim()).join('\t'))];
+  let ok = false;
+  try { await navigator.clipboard.writeText(lines.join('\n')); ok = true; } catch (e) {}
+  document.getElementById('pickCopied').textContent = ok ? 'Copied – paste into a spreadsheet or email.' : 'Copy not allowed by this browser.';
+};
+
 async function loadUsage() {
   try { usage = await getJSON('api.php?action=usage'); } catch (e) { return; }
   const card = document.getElementById('usageCard');
   card.hidden = !(usage.available && usage.days.length);
-  if (!card.hidden) renderUsage();
+  document.getElementById('pickCard').hidden = card.hidden;
+  if (!card.hidden) { renderUsage(); renderPick(); }
 }
 document.getElementById('usageBtns').onclick = e => {
   const b = e.target.closest('button'); if (!b) return;

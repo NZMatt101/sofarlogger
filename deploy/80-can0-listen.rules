@@ -1,0 +1,3 @@
+# USB-CAN adapter (candleLight gs_usb): bring can0 up at 500 kbit/s in LISTEN-ONLY mode whenever it appears.
+# Listen-only: the adapter never transmits (not even ACKs). Change only when deliberately testing transmit.
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="can0", RUN+="/sbin/ip link set can0 type can bitrate 500000 listen-only on", RUN+="/sbin/ip link set can0 up"

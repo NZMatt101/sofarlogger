@@ -23,6 +23,8 @@ import sqlite3
 import struct
 import time
 
+import canbms
+
 log = logging.getLogger("poller")
 
 SCHEMA = """
@@ -944,7 +946,8 @@ DEFAULT_MAX_CHARGE_V = 53.5
 
 # Pi as battery controller (inverter screen in Passive mode). The Pi only ever chooses the inverter's own
 # passive "auto" (it follows the house load itself) or standby; it never sets a power level.
-PI_DEFAULTS = {"floor_pct": 20, "ceiling_pct": 95, "full_every_days": 7, "full_spread_mv": 30}
+PI_DEFAULTS = {"floor_pct": 20, "ceiling_pct": 95, "full_every_days": 7, "full_spread_mv": 30,
+               "full_dc": False, "full_dc_stop_pct": 95}
 PI_TICK_SECONDS = 15            # read the inverter and decide this often
 PI_MIN_SWITCH_SECONDS = 60      # don't flip auto/standby faster than this (passing clouds), except for safety
 PI_RESEND_SECONDS = 300         # repeat the current choice now and then in case the inverter restarted
@@ -953,6 +956,9 @@ PI_RESUME_MARGIN_PCT = 3        # leave the floor/ceiling hold only this far bac
 PI_BMS_MAX_AGE = 180            # older BMS readings count as missing
 PI_CELL_LOW_V = 2.90            # any cell at or below: treat as the floor whatever the BMS percentage says
 PI_CELL_HIGH_V = 3.55           # any cell at or above: treat as the ceiling
+FULLDC_MIN_SUN_W = 50          # "full battery" mode runs only while the AC solar (4000TLM, via the CT) produces
+FULLDC_STEP_W = 50             # follow the house load in steps this big (smaller changes are not resent)
+FULLDC_MAX_W = 3000            # the ME3000SP's passive-mode discharge limit
 
 
 def linked_bms_id(cfg, dev):
@@ -1017,6 +1023,37 @@ def pi_decide(opts, bms, inv, hold, last_full_ts, now):
         return "standby", hold, target, f"battery at {soc}% (limit {target}%): full enough, spare solar exported"
     return "auto", hold, target, f"battery at {soc}%: normal operation" + (" (full charge due)" if target == 100 else "")
 
+
+def fulldc_decide(opts, bms, inv, active):
+    """"Full battery" mode: (active, watts, reason). Pure; called only when pi_decide found the BMS fresh and safe.
+
+    When the battery is full the DC charger (PCM60X) has nowhere to put array 2's power, and the house runs from the
+    AC solar, so that power is wasted. In this mode the ME3000SP discharges exactly the house load instead: the DC
+    charger refills the battery as it goes and all of the AC solar is exported. It starts at 100%, keeps going while
+    the battery stays at or above full_dc_stop_pct (the DC charger is keeping up) and the AC solar produces (daytime),
+    and once stopped waits for 100% again. watts is None when the mode is off or not running.
+    """
+    if not opts.get("full_dc") or not bms:
+        return False, None, None
+    soc = bms.get("soc") or 0
+    stop = opts.get("full_dc_stop_pct", 95)
+    sun = (inv.get("gen_w") or 0) >= FULLDC_MIN_SUN_W
+    can_discharge = bms.get("discharge_fet") == "Yes" and (bms.get("cell_min_v") or 0) > PI_CELL_LOW_V + 0.05
+    if active:
+        if soc < stop:
+            return False, None, f"full-battery mode ended: battery down to {soc}% (stop at {stop}%), the DC solar wasn't keeping up"
+        if not sun:
+            return False, None, "full-battery mode ended: no AC solar (evening or heavy cloud)"
+        if not can_discharge:
+            return False, None, "full-battery mode ended: the BMS is not allowing discharge"
+    elif not (soc >= 100 and sun and can_discharge):
+        return False, None, None
+    load = max(0, inv.get("load_w") or 0)
+    # round DOWN: the battery stays just under the house load (the AC solar covers the last few watts), so no battery
+    # energy is exported at the low export rate
+    watts = min(FULLDC_MAX_W, int(load // FULLDC_STEP_W) * FULLDC_STEP_W)
+    return True, watts, (f"battery full ({soc}%): the battery runs the house ({watts} W), the DC solar refills it "
+                         f"and the AC solar is exported")
 
 # Time-of-use (TOU) slots: up to 10 per ME3000SP in config "tou", used only under Pi control. Each slot:
 # {"on": true, "name": "Night rate", "days": [0..6] (Mon = 0), "start": "HH:MM", "end": "HH:MM",
@@ -1143,6 +1180,11 @@ class Poller:
         self.pi_state = {}        # device id -> Pi control state; see pi_tick()
         self.pi_skipped = set()   # Pi-control devices control_tick won't run (no CT, or a second unit)
         self.reload_config()
+        # Pylontech CAN battery emulator (collector/canbms.py): always running, idle unless a device's "can_bms"
+        # setting is enabled. It reads only self.cfg and self.latest, and writes only its own status file.
+        self.can_bms = canbms.CanBmsEmulator(self.can_bms_opts, self.can_bms_reading,
+                                             os.path.join(os.path.dirname(os.path.abspath(db_path)), "can-bms.json"))
+        self.can_bms.start()
         # After a restart the clock may be wrong and nobody was guarding a timed run, so end it. Standby is safe to keep.
         self.db.execute("UPDATE control_state SET stopping = 'Logger restarted during a timed run' "
                         "WHERE until_ts IS NOT NULL AND stopping IS NULL")
@@ -1390,6 +1432,23 @@ class Poller:
             except (PollError, OSError) as e:
                 log.warning("%s: heartbeat failed: %s", dev["id"], e)
 
+    def can_bms_device(self):
+        """The ME3000SP whose "can_bms" setting is enabled (only one battery can be emulated per CAN adapter)."""
+        for d in self.cfg.get("devices", []):
+            if d.get("driver") == "me3000" and not d.get("retired") and (d.get("can_bms") or {}).get("enabled"):
+                return d
+        return None
+
+    def can_bms_opts(self):
+        d = self.can_bms_device()
+        return canbms.options(d["can_bms"]) if d else None
+
+    def can_bms_reading(self):
+        """(ts, reading) of the linked BMS, from memory only: the emulator must not run on old database values."""
+        d = self.can_bms_device()
+        bms_id = linked_bms_id(self.cfg, d) if d else None
+        return self.latest.get(bms_id) if bms_id else None
+
     def pi_bms(self, dev):
         """Latest values from the battery BMS linked to this inverter (see linked_bms_id)."""
         bms_id = linked_bms_id(self.cfg, dev)
@@ -1480,11 +1539,45 @@ class Poller:
                 slot, num, bms, inv, st.get("tou_done", False), float(dev.get("max_charge_v", DEFAULT_MAX_CHARGE_V)))
             st["reason"] = reason
             want = action if watts is None else f"{action} {watts}"   # what st["sent"] records
+        # "Full battery" mode (switch on the battery page): when full, run the house from the battery so the DC charger
+        # keeps working and all AC solar is exported. TOU charge/keep slots and safety standby take priority.
+        retarget = False
+        if not safety and not (slot and slot["action"] != "reserve"):
+            active, fw, freason = fulldc_decide(opts, bms, inv, st.get("fulldc", False))
+            if active != st.get("fulldc", False) and (freason or active):
+                self.control_event(dev["id"], now, "Pi control: " + (freason if not active else
+                                   "full-battery mode started: the battery runs the house, the 4000TLM exports everything"))
+            st["fulldc"] = active
+            if active:
+                prev = str(st["sent"] or "")
+                if prev.startswith("discharge "):
+                    # hysteresis: keep the current setting while the load is at or up to two steps above it; go down
+                    # at once if the load falls below it (never let the battery supply more than the house uses)
+                    pw = int(prev.split()[1])
+                    load = max(0, inv.get("load_w") or 0)
+                    if pw <= load < pw + 2 * FULLDC_STEP_W:
+                        freason = freason.replace(f"({fw} W)", f"({pw} W)")   # report what is actually commanded
+                        fw = pw
+                action, watts = ("discharge", fw) if fw >= FULLDC_STEP_W else ("standby", None)
+                want = action if watts is None else f"discharge {watts}"
+                st["reason"] = reason = freason
+                # follow the house load at once (every tick), not only after the minimum switch time
+                retarget = prev.startswith("discharge") and action == "discharge"
+        else:
+            if st.get("fulldc") and safety:
+                self.control_event(dev["id"], now, f"Pi control: full-battery mode stopped: {reason}")
+            st["fulldc"] = False
         # Stopping a grid charge is always immediate, like a safety change.
         safety = safety or (str(st["sent"] or "").startswith("charge") and action != "charge")
+        # Leaving full-battery mode (a discharge) is immediate too.
+        safety = safety or (str(st["sent"] or "").startswith("discharge") and action != "discharge")
 
         due = st["sent"] is None or now - st["sent_ts"] >= (PI_RESEND_SECONDS if want == st["sent"] else PI_MIN_SWITCH_SECONDS)
-        if want != st["sent"] and (safety or due) or want == st["sent"] and due:
+        # Back to auto at once when the house is buying power while the inverter waits in standby: the minimum
+        # switch time is there to stop flapping into standby, never to delay supplying the house.
+        importing = (inv.get("grid_w") or 0) < -PI_DEADBAND_W
+        urgent = action == "auto" and str(st["sent"] or "") == "standby" and importing
+        if want != st["sent"] and (safety or due or urgent or retarget) or want == st["sent"] and due:
             try:
                 result, flags = Me3000Control.send(dev, action, watts)
             except PollError as e:

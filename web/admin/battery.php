@@ -8,7 +8,8 @@ const MAX_WATTS = 3000;
 const MAX_MINUTES = 240;
 const DEFAULT_MIN_DISCHARGE_V = 50.0;   // same defaults as poller.py
 const DEFAULT_MAX_CHARGE_V = 53.5;
-const PI_DEFAULTS = ['floor_pct' => 20, 'ceiling_pct' => 95, 'full_every_days' => 7, 'full_spread_mv' => 30];  // poller.py PI_DEFAULTS
+const PI_DEFAULTS = ['floor_pct' => 20, 'ceiling_pct' => 95, 'full_every_days' => 7, 'full_spread_mv' => 30,
+                     'full_dc' => false, 'full_dc_stop_pct' => 95];  // poller.py PI_DEFAULTS
 
 session_start();
 if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(16));
@@ -48,7 +49,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ? throw new InvalidArgumentException("$label must be $min to $max.") : $v;
                 $new = ['floor_pct' => $int('floor_pct', 10, 50, 'Floor'), 'ceiling_pct' => $int('ceiling_pct', 60, 100, 'Ceiling'),
                         'full_every_days' => $int('full_every_days', 0, 30, 'Full charge interval'),
-                        'full_spread_mv' => $int('full_spread_mv', 10, 200, 'Cell spread')];
+                        'full_spread_mv' => $int('full_spread_mv', 10, 200, 'Cell spread'),
+                        'full_dc' => !empty($_POST['full_dc']),
+                        'full_dc_stop_pct' => $int('full_dc_stop_pct', 80, 99, 'Full-battery mode stop')];
                 if ($new['floor_pct'] > $new['ceiling_pct'] - 20) throw new InvalidArgumentException('Keep the floor at least 20% below the ceiling.');
                 $res = tou_reserve_pct($dev);
                 if ($res && $new['floor_pct'] + $res > $new['ceiling_pct'] - 20)
@@ -170,6 +173,9 @@ $estimated = ($settings['battery_type'] ?? '') === 'DEFAULT';
   form.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px 14px; align-items: end; }
   form.grid label, form.grid .field { display: grid; gap: 3px; font-size: 13px; color: var(--muted); }
   form.grid input, form.grid select { width: 100%; color: var(--text); }
+  form.grid label.check { display: flex; gap: 8px; align-items: baseline; color: var(--text); }
+  form.grid label.check input { width: auto; }
+  form.grid .wide { grid-column: 1 / -1; }
   .flash { margin: 0 0 12px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--line); }
   .flash.ok { border-color: var(--good, #1f9d55); }
   .flash.err { border-color: var(--bad, #c0392b); color: var(--bad, #c0392b); }
@@ -268,6 +274,12 @@ $estimated = ($settings['battery_type'] ?? '') === 'DEFAULT';
       <label>Ceiling: stop charging at (%) <input name="ceiling_pct" type="number" min="60" max="100" value="<?= h($pi['ceiling_pct']) ?>" required></label>
       <label>Full charge to 100% every (days, 0 = never) <input name="full_every_days" type="number" min="0" max="30" value="<?= h($pi['full_every_days']) ?>" required></label>
       <label>…or sooner when cells differ by (mV) <input name="full_spread_mv" type="number" min="10" max="200" value="<?= h($pi['full_spread_mv']) ?>" required></label>
+      <label class="check wide"><input type="checkbox" name="full_dc" value="1"<?= !empty($pi['full_dc']) ? ' checked' : '' ?>>
+        When the battery is full, run the house from it
+        <span class="help">: from 100% in daylight the battery supplies the house load (updated every 15 s), so the DC solar charger
+        keeps refilling it and all of the AC solar (4000TLM) is exported instead of array 2's power going to waste.
+        Stops at the level below, at dusk, or on any BMS warning, and starts again at the next 100%.</span></label>
+      <label>…stop when the battery falls to (%) <input name="full_dc_stop_pct" type="number" min="80" max="99" value="<?= h($pi['full_dc_stop_pct']) ?>" required></label>
       <div class="actions"><button class="primary" onclick="return this.form.controller.value === '<?= $piMode ? 'pi' : 'inverter' ?>' || confirm(this.form.controller.value === 'pi'
         ? 'Switch to Pi control? Set the inverter screen to Passive mode as well (Settings > Work Mode Set > Passive Mode).'
         : 'Switch back to inverter control? Then set Work Mode to Auto on the inverter screen.')">Save</button></div>

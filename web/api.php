@@ -175,14 +175,42 @@ case 'daily':
     break;
 
 case 'monthly':
-    $sql = "SELECT device, substr(day, 1, 7) AS month, SUM(e) AS energy_kwh, COUNT(*) AS days FROM (
+    // Past months never change, but summing them means scanning every reading (about 2 s on a Pi 3). So the whole
+    // answer is reused for MONTHLY_TTL seconds, and when it is rebuilt, finished months come from a second cache
+    // that is only redone when the number of readings before this month changes (history imported or cleared in
+    // Admin); just the current month is summed again.
+    $answer = dirname(DB_PATH) . '/cache-monthly-answer-' . md5($_GET['device'] ?? '(site)') . '.json';
+    if (is_readable($answer) && time() - filemtime($answer) < 300) {
+        header('Content-Type: application/json');
+        header('Cache-Control: no-store');
+        readfile($answer);
+        break;
+    }
+    $where = isset($_GET['device']) ? 'device = :d' : NOT_BATTERY;
+    $monthly = function ($range) use ($db, $where) {
+        $stmt = $db->prepare("SELECT device, substr(day, 1, 7) AS month, SUM(e) AS energy_kwh, COUNT(*) AS days FROM (
               SELECT device, date(ts, 'unixepoch', 'localtime') AS day, MAX(energy_today_kwh) AS e
-              FROM readings" . (isset($_GET['device']) ? ' WHERE device = :d' : ' WHERE ' . NOT_BATTERY) . '
+              FROM readings WHERE $where AND $range
               GROUP BY device, day)
-            GROUP BY device, month ORDER BY month';
-    $stmt = $db->prepare($sql);
-    if (isset($_GET['device'])) $stmt->bindValue(':d', $_GET['device']);
-    json_out(['rows' => rows($stmt)]);
+            GROUP BY device, month ORDER BY month");
+        if (isset($_GET['device'])) $stmt->bindValue(':d', $_GET['device']);
+        $stmt->bindValue(':ms', MONTH_START, SQLITE3_INTEGER);
+        return rows($stmt);
+    };
+    define('MONTH_START', strtotime(date('Y-m-01 00:00:00')));
+    $fp = $db->prepare("SELECT COUNT(*) FROM readings WHERE $where AND ts < :ms");
+    if (isset($_GET['device'])) $fp->bindValue(':d', $_GET['device']);
+    $fp->bindValue(':ms', MONTH_START, SQLITE3_INTEGER);
+    $count = (int)$fp->execute()->fetchArray(SQLITE3_NUM)[0];
+    $file = dirname(DB_PATH) . '/cache-monthly-' . md5($_GET['device'] ?? '(site)') . '.json';
+    $cache = is_readable($file) ? json_decode((string)file_get_contents($file), true) : null;
+    if (!is_array($cache) || ($cache['month_start'] ?? 0) !== MONTH_START || ($cache['count'] ?? -1) !== $count) {
+        $cache = ['month_start' => MONTH_START, 'count' => $count, 'rows' => $monthly('ts < :ms')];
+        @file_put_contents($file . '.tmp', json_encode($cache)) && @rename($file . '.tmp', $file);
+    }
+    $out = ['rows' => array_merge($cache['rows'], $monthly('ts >= :ms'))];
+    @file_put_contents($answer . '.tmp', json_encode($out)) && @rename($answer . '.tmp', $answer);
+    json_out($out);
     break;
 
 case 'events':

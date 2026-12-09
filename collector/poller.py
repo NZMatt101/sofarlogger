@@ -598,6 +598,7 @@ class Pcm60xDriver:
     The charge energy counts as solar generation; it reaches the house as battery discharge, which the
     ME3000SP's CT already counts as house use, so nothing is double counted.
     """
+    POLL_SECONDS = 15        # full-battery mode trims the battery's output to this charger's measured output
     STORE_ON_CHANGE = False
     QUERIES = ("QPI", "QID", "QVFW", "QPIRI", "QBEQI", "QPIGS", "QPIWS")
     SETTINGS_EVERY = 3600
@@ -947,7 +948,7 @@ DEFAULT_MAX_CHARGE_V = 53.5
 # Pi as battery controller (inverter screen in Passive mode). The Pi only ever chooses the inverter's own
 # passive "auto" (it follows the house load itself) or standby; it never sets a power level.
 PI_DEFAULTS = {"floor_pct": 20, "ceiling_pct": 95, "full_every_days": 7, "full_spread_mv": 30,
-               "full_dc": False, "full_dc_stop_pct": 95, "full_dc_max_net_w": 100, "full_dc_window_min": 10,
+               "full_dc": False, "full_dc_stop_pct": 95, "full_dc_window_min": 10,
                "full_dc_latest": ""}
 PI_TICK_SECONDS = 15            # read the inverter and decide this often
 PI_MIN_SWITCH_SECONDS = 60      # don't flip auto/standby faster than this (passing clouds), except for safety
@@ -957,10 +958,12 @@ PI_RESUME_MARGIN_PCT = 3        # leave the floor/ceiling hold only this far bac
 PI_BMS_MAX_AGE = 180            # older BMS readings count as missing
 PI_CELL_LOW_V = 2.90            # any cell at or below: treat as the floor whatever the BMS percentage says
 PI_CELL_HIGH_V = 3.55           # any cell at or above: treat as the ceiling
+FULLDC_START_PCT = 99          # start (and restart after a pause) at this battery level: the last 1% can linger at float
 FULLDC_MIN_SUN_W = 50          # "full battery" mode runs only while the AC solar (4000TLM, via the CT) produces
 FULLDC_STEP_W = 50             # follow the house load in steps this big (smaller changes are not resent)
 FULLDC_MAX_W = 3000            # the ME3000SP's passive-mode discharge limit
-FULLDC_FLOAT_MARGIN_V = 0.1    # battery this far above the DC charger's float voltage: charger not expected to supply yet
+FULLDC_MIN_USEFUL_W = 200      # DC charger's own output below this, averaged over the window: end the mode
+FULLDC_LOW_WAIT_S = 3600       # after ending on a low DC charger, wait this long before starting again
 
 
 def linked_bms_id(cfg, dev):
@@ -1026,20 +1029,20 @@ def pi_decide(opts, bms, inv, hold, last_full_ts, now):
     return "auto", hold, target, f"battery at {soc}%: normal operation" + (" (full charge due)" if target == 100 else "")
 
 
-def fulldc_decide(opts, bms, inv, active, net_avg_w=None, latest_passed=False, blocked=False):
-    """"Full battery" mode: (active, watts, reason, block_today). Pure; called only when pi_decide found the BMS fresh
-    and safe.
+def fulldc_decide(opts, bms, inv, active, latest_passed=False, blocked=False, dc_avg_w=None):
+    """"Full battery" mode: (active, watts, reason, block). Pure; called only when pi_decide found the BMS fresh
+    and safe. block: True = not again today, "wait" = not again for FULLDC_LOW_WAIT_S, False = at the next start level.
 
     When the battery is full the DC charger (PCM60X) has nowhere to put array 2's power, and the house runs from the
     AC solar, so that power is wasted. In this mode the ME3000SP discharges just under the house load instead: the DC
-    charger refills the battery as it goes and all of the AC solar is exported. It starts at 100% in daylight and ends:
-      * when the DC charger stops keeping up: the battery's net power (BMS, + charging / - discharging) averaged over
-        full_dc_window_min is below -full_dc_max_net_w (net_avg_w; None until a full window has been seen). From then
-        on stored energy (worth the import rate later) would be spent to export AC solar at the export rate;
-      * at full_dc_latest (local "HH:MM", optional backstop);
-      * when the battery falls to full_dc_stop_pct, or there is no AC solar, or the BMS blocks discharging.
-    The first two block a restart until the next day (block_today), since the battery still reads 100%; the others
-    allow it again at the next 100%. watts is None when the mode is off or not running.
+    charger supplies as much of that as it can and all of the AC solar is exported. Whether the DC charger keeps up is
+    judged by the battery level alone: if it can't, the battery falls to full_dc_stop_pct, the mode pauses, normal
+    control lets the DC charger refill the battery, and the mode starts again at FULLDC_START_PCT. (The battery's net power can't
+    tell "the DC solar is short" from "the charger is sharing the load at float voltage", so it isn't used.)
+    The mode ends when the DC charger's own output averaged over full_dc_window_min (dc_avg_w; None until a full
+    window has been seen) falls below FULLDC_MIN_USEFUL_W (evening or long cloud), when there is no AC solar, when
+    the BMS blocks discharging, or at full_dc_latest (optional; this one blocks a restart until the next day).
+    watts is None when the mode is off or not running.
     """
     if not opts.get("full_dc") or not bms:
         return False, None, None, False
@@ -1048,20 +1051,20 @@ def fulldc_decide(opts, bms, inv, active, net_avg_w=None, latest_passed=False, b
     sun = (inv.get("gen_w") or 0) >= FULLDC_MIN_SUN_W
     can_discharge = bms.get("discharge_fet") == "Yes" and (bms.get("cell_min_v") or 0) > PI_CELL_LOW_V + 0.05
     if active:
-        limit = opts.get("full_dc_max_net_w", 100)
-        if net_avg_w is not None and net_avg_w < -limit:
-            return False, None, (f"full-battery mode ended for today: the DC solar no longer covers the house (battery "
-                                 f"net {-net_avg_w:.0f} W out over {opts.get('full_dc_window_min', 10)} min, limit "
-                                 f"{limit} W)"), True
         if latest_passed:
             return False, None, f"full-battery mode ended for today: latest stop time {opts.get('full_dc_latest')}", True
         if soc < stop:
-            return False, None, f"full-battery mode ended: battery down to {soc}% (stop at {stop}%), the DC solar wasn't keeping up", False
+            return False, None, (f"full-battery mode paused: battery down to {soc}% (stop at {stop}%), the DC solar "
+                                 f"wasn't keeping up; it refills the battery and the mode starts again at {FULLDC_START_PCT}%"), False
+        if dc_avg_w is not None and dc_avg_w < FULLDC_MIN_USEFUL_W:
+            return False, None, (f"full-battery mode ended: the DC solar charger gives only {dc_avg_w:.0f} W "
+                                 f"(under {FULLDC_MIN_USEFUL_W} W, evening or heavy cloud); "
+                                 f"not again for {FULLDC_LOW_WAIT_S // 60} min"), "wait"
         if not sun:
             return False, None, "full-battery mode ended: no AC solar (evening or heavy cloud)", False
         if not can_discharge:
             return False, None, "full-battery mode ended: the BMS is not allowing discharge", False
-    elif blocked or latest_passed or not (soc >= 100 and sun and can_discharge):
+    elif blocked or latest_passed or not (soc >= FULLDC_START_PCT and sun and can_discharge):
         return False, None, None, False
     load = max(0, inv.get("load_w") or 0)
     # round DOWN: the battery stays just under the house load (the AC solar covers the last few watts), so no battery
@@ -1448,13 +1451,14 @@ class Poller:
             except (PollError, OSError) as e:
                 log.warning("%s: heartbeat failed: %s", dev["id"], e)
 
-    def dc_charger_float_v(self):
-        """Float voltage of the site's DC solar charger (PCM60X), from its latest reading in memory; None if none."""
+    def dc_charger_reading(self, now, newer_than=None, max_age=60):
+        """Latest in-memory reading of the site's DC solar charger (PCM60X), if fresh; None otherwise."""
         for d in self.cfg.get("devices", []):
             if d.get("driver") == "pcm60x" and not d.get("retired"):
                 got = self.latest.get(d["id"])
-                v = got[1].get("float_v") if got else None
-                return float(v) if v else None
+                if not got or now - got[0] > max_age or (newer_than is not None and got[0] <= newer_than):
+                    return None
+                return got[1]
         return None
 
     def can_bms_device(self):
@@ -1570,47 +1574,40 @@ class Poller:
         if not safety and not (slot and slot["action"] != "reserve"):
             lt = time.localtime(now)
             today = time.strftime("%Y-%m-%d", lt)
-            # the battery's net power while the mode runs, to see whether the DC solar still covers the house
+            # the DC charger's own output while the mode runs, averaged over the window: low = evening (or long cloud)
             win = max(1, int(opts.get("full_dc_window_min", 10))) * 60
-            samples = st.setdefault("fd_samples", [])
-            if st.get("fulldc"):
-                net = bms.get("batt_power_w")
-                if net is None and bms.get("batt_v") is not None and bms.get("batt_a") is not None:
-                    net = bms["batt_v"] * bms["batt_a"]
-                # A DC charger holding float only starts supplying once the battery has come down to its float
-                # voltage: just after a full charge the battery sits above it for a few minutes and covers the house
-                # itself (surface charge, a few Wh). Only judge "is the DC solar keeping up?" from that point on.
-                fv = self.dc_charger_float_v()
-                above = fv is not None and bms.get("batt_v") is not None and bms["batt_v"] > fv + FULLDC_FLOAT_MARGIN_V
-                if above:
-                    samples.clear()
-                    st["fd_since"] = now
-                elif net is not None:
-                    samples.append((now, float(net)))
-            samples[:] = [x for x in samples if now - x[0] <= win]
-            net_avg = (sum(w for _, w in samples) / len(samples)) if samples and now - st.get("fd_since", now) >= win else None
+            pcm = self.dc_charger_reading(now)
+            pacs = st.setdefault("fd_pac", [])
+            if st.get("fulldc") and pcm is not None:
+                pacs.append((now, float(pcm.get("pac") or 0)))
+            elif not st.get("fulldc"):
+                pacs.clear()
+            pacs[:] = [x for x in pacs if now - x[0] <= win]
+            pac_avg = (sum(w for _, w in pacs) / len(pacs)) if pacs and now - st.get("fd_since", now) >= win else None
             latest = str(opts.get("full_dc_latest") or "")
             try:
                 latest_passed = bool(latest) and lt.tm_hour * 60 + lt.tm_min >= tou_minutes(latest)
             except ValueError:
                 latest_passed = False
-            active, fw, freason, block = fulldc_decide(opts, bms, inv, st.get("fulldc", False), net_avg, latest_passed,
-                                                       st.get("fd_block") == today)
-            if block:
+            active, fw, freason, block = fulldc_decide(opts, bms, inv, st.get("fulldc", False), latest_passed,
+                                                       st.get("fd_block") == today or now < st.get("fd_wait", 0), pac_avg)
+            if block == "wait":
+                st["fd_wait"] = now + FULLDC_LOW_WAIT_S
+            elif block:
                 st["fd_block"] = today
             if active and not st.get("fulldc"):
-                st["fd_since"], samples[:] = now, []
+                st["fd_since"], pacs[:] = now, []
             if active != st.get("fulldc", False) and (freason or active):
                 self.control_event(dev["id"], now, "Pi control: " + (freason if not active else
                                    "full-battery mode started: the battery runs the house, the 4000TLM exports everything"))
             st["fulldc"] = active
             if active:
                 prev = str(st["sent"] or "")
+                load = max(0, inv.get("load_w") or 0)
                 if prev.startswith("discharge "):
                     # hysteresis: keep the current setting while the load is at or up to two steps above it; go down
                     # at once if the load falls below it (never let the battery supply more than the house uses)
                     pw = int(prev.split()[1])
-                    load = max(0, inv.get("load_w") or 0)
                     if pw <= load < pw + 2 * FULLDC_STEP_W:
                         freason = freason.replace(f"({fw} W)", f"({pw} W)")   # report what is actually commanded
                         fw = pw

@@ -9,7 +9,7 @@ const MAX_MINUTES = 240;
 const DEFAULT_MIN_DISCHARGE_V = 50.0;   // same defaults as poller.py
 const DEFAULT_MAX_CHARGE_V = 53.5;
 const PI_DEFAULTS = ['floor_pct' => 20, 'ceiling_pct' => 95, 'full_every_days' => 7, 'full_spread_mv' => 30,
-                     'full_dc' => false, 'full_dc_stop_pct' => 95, 'full_dc_max_net_w' => 100, 'full_dc_window_min' => 10,
+                     'full_dc' => false, 'full_dc_stop_pct' => 95, 'full_dc_window_min' => 10,
                      'full_dc_latest' => ''];  // poller.py PI_DEFAULTS
 
 session_start();
@@ -53,7 +53,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'full_spread_mv' => $int('full_spread_mv', 10, 200, 'Cell spread'),
                         'full_dc' => !empty($_POST['full_dc']),
                         'full_dc_stop_pct' => $int('full_dc_stop_pct', 80, 99, 'Full-battery mode stop'),
-                        'full_dc_max_net_w' => $int('full_dc_max_net_w', 20, 1000, 'Net discharge limit'),
                         'full_dc_window_min' => $int('full_dc_window_min', 3, 60, 'Averaging time'),
                         'full_dc_latest' => trim($_POST['full_dc_latest'] ?? '')];
                 if ($new['full_dc_latest'] !== '' && !preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $new['full_dc_latest']))
@@ -285,13 +284,13 @@ $estimated = ($settings['battery_type'] ?? '') === 'DEFAULT';
         <span class="help">: from 100% in daylight the battery supplies the house load (updated every 15 s), so the DC solar charger
         keeps refilling it and all of the AC solar (4000TLM) is exported instead of array 2's power going to waste.
         Stops at the level below, at dusk, or on any BMS warning, and starts again at the next 100%.</span></label>
-      <label>…stop when the battery falls to (%) <input name="full_dc_stop_pct" type="number" min="80" max="99" value="<?= h($pi['full_dc_stop_pct']) ?>" required></label>
-      <label>…or when the battery is net-discharging more than (W) <input name="full_dc_max_net_w" type="number" min="20" max="1000" value="<?= h($pi['full_dc_max_net_w']) ?>" required></label>
-      <label>…averaged over (minutes) <input name="full_dc_window_min" type="number" min="3" max="60" value="<?= h($pi['full_dc_window_min']) ?>" required></label>
+      <label>…pause when the battery falls to (%) <input name="full_dc_stop_pct" type="number" min="80" max="99" value="<?= h($pi['full_dc_stop_pct']) ?>" required></label>
+      <label>…end when the DC charger averages under 200 W for (minutes) <input name="full_dc_window_min" type="number" min="3" max="60" value="<?= h($pi['full_dc_window_min']) ?>" required></label>
       <label>…latest stop time (blank = none) <input name="full_dc_latest" type="time" value="<?= h($pi['full_dc_latest']) ?>"></label>
-      <p class="help wide">Net-discharging means the DC solar no longer covers the house, so the mode would be spending stored
-        energy (worth the import price later) to export AC solar at the export price. After that stop, or the latest time,
-        it waits until the next day.</p>
+      <p class="help wide">The battery always supplies the house load and the DC charger supplies as much of it as it can.
+        If the DC solar can't keep up, the battery slowly falls; at the pause level normal control lets the DC charger refill
+        it, and the mode starts again at 100%. It ends in the evening when the DC charger's own output stays low (or the AC
+        solar stops), and at the latest stop time if one is set (then it waits until the next day).</p>
       <div class="actions"><button class="primary" onclick="return this.form.controller.value === '<?= $piMode ? 'pi' : 'inverter' ?>' || confirm(this.form.controller.value === 'pi'
         ? 'Switch to Pi control? Set the inverter screen to Passive mode as well (Settings > Work Mode Set > Passive Mode).'
         : 'Switch back to inverter control? Then set Work Mode to Auto on the inverter screen.')">Save</button></div>
